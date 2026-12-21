@@ -104,6 +104,8 @@ def main():
     conf = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else str(Path(__file__).resolve().parents[1] / 'conf/apple/j815.conf')
     out = Path(sys.argv[3]) if len(sys.argv) > 3 else d / 'SPKSWEEP-REPORT.json'
     glob, spk = load_conf(conf)
+    global CH
+    CH = int(glob.get('channels', CH))  # the profile's feedback channel count
     sig = json.loads((d / 'signal.json').read_text())
     rawp = d / 'sense.raw.gz'
     raw = np.frombuffer(gzip.open(rawp).read() if rawp.exists() else (d / 'sense.raw').read_bytes(), '<i2')
@@ -134,7 +136,9 @@ def main():
         xtalk = float(others.max() / pair_rms[act]) if pair_rms[act] else float('inf')
         vs = int(c.get('vs_chan', -1)); is_ = int(c.get('is_chan', -1))
         vsc = float(c.get('vs_scale', 14)); isc = float(c.get('is_scale', 3.75)); znom = float(c.get('z_nominal', 0))
-        cfg_delay = int(c.get('current_delay_samples', 0))
+        cur_delay = int(c.get('current_delay_samples', 0))
+        volt_delay = int(c.get('voltage_delay_samples', 0))
+        cfg_delay = cur_delay - volt_delay
         hyps = {}
         for label, (cv, ci) in (('even=V', (2 * act, 2 * act + 1)), ('odd=V', (2 * act + 1, 2 * act))):
             v = seg[:, cv] * vsc / 32768; i = seg[:, ci] * isc / 32768
@@ -184,7 +188,10 @@ def main():
         else:
             lag = best[1]; jb = hyps[best]
             if -lag != cfg_delay:
-                verdict.append(f'current lag {lag:+d} sample(s) (= current_delay_samples {-lag}); profile has {cfg_delay}')
+                verdict.append(
+                    f'current lag {lag:+d} sample(s) (= current_delay_samples {-lag}; negative = voltage_delay_samples {lag}); '
+                    f'profile has current_delay_samples={cur_delay}, voltage_delay_samples={volt_delay}'
+                )
             if len(cand) > 1:
                 verdict.append(f'lag ambiguous: {sorted(k[1] for k in cand)} all physical')
             if not (0.8 <= jb['r_ratio'] <= 1.3):
@@ -201,7 +208,8 @@ def main():
                   f'  {j["peak_over_min"]:5.2f}  {j["hf_rise"]:5.2f}  {j["hf_phase"]:+6.1f}  {j["min_real"]:5.2f}  {"y" if j["physical"] else "-"} {mark}')
         results.append(dict(name=name, pair=act, crosstalk=xtalk, crosstalk_raw=xtalk_raw, order_from=order_from, passed=ok, problems=verdict, envelope_cv=[cv_even, cv_odd],
                             best=None if best is None else dict(v_chan=best[2], i_chan=best[3], lag=best[1], **hyps[best]),
-                            profile=dict(vs_chan=vs, is_chan=is_, current_delay_samples=cfg_delay, z_nominal=znom)))
+                            profile=dict(vs_chan=vs, is_chan=is_, current_delay_samples=cur_delay,
+                                         voltage_delay_samples=volt_delay, z_nominal=znom)))
 
     # Replay the daemon's SENSE power lines (speakersafetyd -v) against the capture, if they are there.
     replay = {}
@@ -210,20 +218,32 @@ def main():
         print('\nWARNING: speakersafetyd panicked during the sweep'); ok_all = False
     rows = {}
     for m in re.finditer(r'SENSE name=(.*?) frames=(\d+) rate=(\d+) delay=(\d+) priming=(\d+) power=(-?[\d.]+)', log):
-        rows.setdefault(m[1], []).append((int(m[2]), int(m[4]), float(m[6])))
+        rows.setdefault(m[1], []).append((int(m[2]), int(m[4]), int(m[5]), float(m[6])))
     for name, rr in rows.items():
-        c = spk[name]; vs = int(c['vs_chan']); is_ = int(c['is_chan']); dl = int(c.get('current_delay_samples', 0))
+        c = spk[name]; vs = int(c['vs_chan']); is_ = int(c['is_chan']); dl = int(c.get('current_delay_samples', 0)); vdl = int(c.get('voltage_delay_samples', 0))
         at, prev, errs = 0, None, []
-        for frames, delay, power in rr:
+        for frames, delay, priming, power in rr:
             if at + frames > len(raw):
                 break
+            if frames == 0:
+                continue
+            if priming:
+                prev = None
             v = raw[at:at + frames, vs] * float(c['vs_scale']) / 32768
             i = raw[at:at + frames, is_] * float(c['is_scale']) / 32768
-            if dl:
-                al = np.empty_like(i); al[dl:] = i[:-dl]; al[:dl] = prev if prev is not None else float(c['is_scale']) * np.sign(v[0]); prev = i[-1]
+            if vdl:
+                p = np.empty_like(v)
+                p[vdl:] = v[:-vdl] * i[vdl:]
+                p[:vdl] = prev * i[:vdl] if prev is not None else np.abs(i[:vdl]) * float(c['vs_scale'])
+                prev = v[-1]
+            elif dl:
+                p = np.empty_like(v)
+                p[dl:] = v[dl:] * i[:-dl]
+                p[:dl] = v[:dl] * prev if prev is not None else np.abs(v[:dl]) * float(c['is_scale'])
+                prev = i[-1]
             else:
-                al = i
-            errs.append(abs(float(np.mean(v * al)) - power)); at += frames
+                p = v * i
+            errs.append(abs(float(np.mean(p)) - power)); at += frames
         replay[name] = dict(periods=len(errs), max_abs_error_W=max(errs) if errs else None)
     if replay:
         print('\ndaemon power replay (max |error| W per speaker):', {k: v['max_abs_error_W'] for k, v in replay.items()})
